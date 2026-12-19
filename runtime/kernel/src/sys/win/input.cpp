@@ -132,6 +132,21 @@ bool im_AddBinding(InputMgr*, const char *pDeviceName, const char *pTriggerName,
                    const char *pActionName, float rangeLow, float rangeHigh)
 {
 	if (!pDeviceName || !pTriggerName || !pActionName) return false;
+
+	// The profile binds the mouse wheel in both directions at once and passes
+	// an empty name for a direction that has no command: nothing to bind.
+	if (!pActionName[0]) return false;
+
+	// ... and it passes wheel-down as -0.1 .. -255, the larger value first.
+	// DirectInput's AddBinding puts the pair in order, and so does this one;
+	// otherwise no value is ever inside the range.
+	if (rangeLow > rangeHigh)
+	{
+		const float fTemp = rangeLow;
+		rangeLow  = rangeHigh;
+		rangeHigh = fTemp;
+	}
+
 	LTMacBinding cBind;
 	cBind.m_sDevice  = pDeviceName;
 	cBind.m_sTrigger = pTriggerName;
@@ -158,6 +173,10 @@ bool im_ScaleTrigger(InputMgr*, const char *pDeviceName, const char *pTriggerNam
 	return true;
 }
 
+// One notch of the mouse wheel, in DirectInput's units (WHEEL_DELTA). The
+// bindings in autoexec.cfg and in the player's profile are ranges of this value.
+const float kWheelNotchValue = 120.0f;
+
 // The heart of it: sample devices -> actions + axis offsets.
 void im_ReadInput(InputMgr*, BYTE *pActionsOn, float axisOffsets[3])
 {
@@ -167,6 +186,7 @@ void im_ReadInput(InputMgr*, BYTE *pActionsOn, float axisOffsets[3])
 	// once here so every binding this frame sees the same value.
 	float fMouseDX = 0.0f, fMouseDY = 0.0f;
 	LTMacInput_ConsumeMouseDelta(&fMouseDX, &fMouseDY);
+	const float fMouseWheel = (float)LTMacInput_TakeWheelNotch() * kWheelNotchValue;
 
 	bool bKeyboard = im_IsDeviceEnabled("##keyboard");
 	bool bMouse    = im_IsDeviceEnabled("##mouse");
@@ -202,9 +222,10 @@ void im_ReadInput(InputMgr*, BYTE *pActionsOn, float axisOffsets[3])
 		}
 		else if (bMouse && im_IsMouse(cBind.m_sDevice.c_str()))
 		{
-			if (cBind.m_nAxis == 0 || cBind.m_nAxis == 1)
+			if (cBind.m_nAxis >= 0)
 			{
-				float fValue = (cBind.m_nAxis == 0) ? fMouseDX : fMouseDY;
+				float fValue = (cBind.m_nAxis == 0) ? fMouseDX :
+				               (cBind.m_nAxis == 1) ? fMouseDY : fMouseWheel;
 				if (cBind.m_fRangeLow == 0.0f && cBind.m_fRangeHigh == 0.0f)
 				{
 					// Continuous axis -> axis offset (Axis1 = -1 -> index 0).
@@ -223,6 +244,10 @@ void im_ReadInput(InputMgr*, BYTE *pActionsOn, float axisOffsets[3])
 				{
 					if (cBind.m_nActionCode >= 0 && pActionsOn)
 						pActionsOn[cBind.m_nActionCode] = 1;
+					if (s_nTrace)
+						fprintf(stderr, "[in] action '%s' (code %d) ON via %s %.0f\n",
+						        cBind.m_sAction.c_str(), cBind.m_nActionCode,
+						        cBind.m_sTrigger.c_str(), fValue);
 				}
 			}
 			else if (cBind.m_nObject >= 3)
@@ -461,6 +486,7 @@ bool im_StartDeviceTrack(InputMgr*, uint32, uint32)
 		g_aMacTrackIgnoreKey[i] = LTMacInput_IsDIKDown(i);
 	for (unsigned b = 0; b < kNumMouseButtons; ++b)
 		g_aMacTrackIgnoreBtn[b] = LTMacInput_IsMouseButtonDown(b);
+	LTMacInput_ClearWheel();      // only a notch turned from now on counts
 	return true;
 }
 
@@ -469,6 +495,7 @@ bool im_EndDeviceTrack()
 	g_bMacTracking = false;
 	memset(g_aMacTrackIgnoreKey, 0, sizeof(g_aMacTrackIgnoreKey));
 	memset(g_aMacTrackIgnoreBtn, 0, sizeof(g_aMacTrackIgnoreBtn));
+	LTMacInput_ClearWheel();      // the rest of that turn is not a command
 	return true;
 }
 
@@ -534,6 +561,22 @@ bool im_TrackDevice(DeviceInput *pInputArray, uint32 *pInOut)
 		cIn.m_ControlCode = (uint16)(kMouseButton0 + b);
 		cIn.m_nObjectId   = kMouseButton0 + b;
 		cIn.m_InputValue  = 1;
+	}
+
+	// The wheel. The menu reads the sign of the value: > 0 is "Wheel Up".
+	const int nNotch = LTMacInput_TakeWheelNotch();
+	if (nNotch && nOut < nMax)
+	{
+		DeviceInput &cIn = pInputArray[nOut++];
+		memset(&cIn, 0, sizeof(cIn));
+		cIn.m_DeviceType  = DEVICETYPE_MOUSE;
+		LTSNPrintF(cIn.m_DeviceName, sizeof(cIn.m_DeviceName), "##mouse");
+		cIn.m_ControlType = CONTROLTYPE_ZAXIS;
+		LTSNPrintF(cIn.m_ControlName, sizeof(cIn.m_ControlName), "%s",
+		           im_MouseObjectName(kMouseAxisZ));
+		cIn.m_ControlCode = (uint16)kMouseAxisZ;
+		cIn.m_nObjectId   = kMouseAxisZ;
+		cIn.m_InputValue  = (uint32)(int32)((float)nNotch * kWheelNotchValue);
 	}
 
 	*pInOut = nOut;

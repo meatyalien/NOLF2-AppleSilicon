@@ -169,6 +169,19 @@ static bool  g_aDIKDown[DIK_STATE_SIZE];
 static float g_fMouseDX = 0.0f, g_fMouseDY = 0.0f;
 static bool  g_aMouseDown[3];
 
+// Mouse wheel: whole notches waiting to be sampled (+ up, - down), the part of
+// a notch a trackpad swipe has covered so far, and the release between two
+// notches (see LTMacInput_TakeWheelNotch).
+static int   g_nWheelNotches = 0;
+static float g_fWheelPoints  = 0.0f;
+static bool  g_bWheelRelease = false;
+
+// Finger travel that counts as one notch, in points.
+static const float kWheelPointsPerNotch = 40.0f;
+// Notches that may wait. One is taken every second frame, so this bounds how
+// long the wheel can still act after the player has stopped turning it.
+static const int   kMaxWheelNotches     = 6;
+
 // Previous modifier flags, to synthesise key up/down from flagsChanged.
 static NSUInteger g_nPrevFlags = 0;
 
@@ -187,6 +200,71 @@ static void input_PushKeyUp(unsigned int nVK)
 		return;
 	g_aKeyUps[g_nKeyUps] = nVK;
 	++g_nKeyUps;
+}
+
+// --------------------------------------------------------------------------
+// Mouse wheel (issue #33)
+//
+// DirectInput reports the wheel as the mouse's Z axis, 120 units per notch. On
+// macOS it arrives as scroll events, meant for scrolling a document, and four
+// things about them are wrong for a notch that is bound to a command:
+//
+//   * The amount is accelerated: a slow notch of a wheel mouse is a fraction of
+//     a line, a fast one many lines. => One event is one notch; only its
+//     direction counts.
+//   * A trackpad or Magic Mouse has no notches, it reports finger travel in
+//     points. => The travel is summed up into notches.
+//   * After a flick the system goes on sending events with nobody touching
+//     anything (momentum). => Ignored.
+//   * "Natural scrolling" reverses the direction. => Undone, so that up is the
+//     wheel's own up whatever the setting in System Settings.
+//
+// And with Shift held, macOS turns a vertical scroll into a horizontal one.
+// Shift is the default run key, so the horizontal amount is used then.
+// --------------------------------------------------------------------------
+static void input_AddWheelEvent(NSEvent *ev)
+{
+	if ([ev momentumPhase] != NSEventPhaseNone)
+		return;
+
+	if ([ev phase] & (NSEventPhaseMayBegin | NSEventPhaseBegan))
+		g_fWheelPoints = 0.0f;
+
+	float fDelta = (float)[ev scrollingDeltaY];
+	if (fDelta == 0.0f && ([ev modifierFlags] & NSEventModifierFlagShift))
+		fDelta = (float)[ev scrollingDeltaX];
+	if (fDelta == 0.0f)
+		return;
+	if ([ev isDirectionInvertedFromDevice])
+		fDelta = -fDelta;
+
+	int nNotches;
+	if ([ev hasPreciseScrollingDeltas])
+	{
+		if ((fDelta > 0.0f) != (g_fWheelPoints > 0.0f))
+			g_fWheelPoints = 0.0f;   // turned round: start again from here
+		g_fWheelPoints += fDelta;
+		nNotches = (int)(g_fWheelPoints / kWheelPointsPerNotch);
+		g_fWheelPoints -= (float)nNotches * kWheelPointsPerNotch;
+	}
+	else
+	{
+		nNotches = (fDelta > 0.0f) ? 1 : -1;
+	}
+
+	if (nNotches)
+	{
+		if ((nNotches > 0) != (g_nWheelNotches > 0))
+			g_nWheelNotches = 0;     // the other way now; forget what is waiting
+		g_nWheelNotches += nNotches;
+		if (g_nWheelNotches >  kMaxWheelNotches) g_nWheelNotches =  kMaxWheelNotches;
+		if (g_nWheelNotches < -kMaxWheelNotches) g_nWheelNotches = -kMaxWheelNotches;
+	}
+
+	if (getenv("LT_TRACE_INPUT"))
+		fprintf(stderr, "[in] EVENT wheel %+.2f %s -> %+d notch(es), %d waiting\n",
+		        fDelta, [ev hasPreciseScrollingDeltas] ? "points" : "lines",
+		        nNotches, g_nWheelNotches);
 }
 
 // --------------------------------------------------------------------------
@@ -291,6 +369,8 @@ bool LTMacInput_HandleEvent(void *pNSEvent)
 		case NSEventTypeOtherMouseDown:  g_aMouseDown[2] = true;  return true;
 		case NSEventTypeOtherMouseUp:    g_aMouseDown[2] = false; return true;
 
+		case NSEventTypeScrollWheel:     input_AddWheelEvent(ev); return true;
+
 		default:
 			break;
 	}
@@ -374,6 +454,28 @@ void LTMacInput_ClearMouseDelta(void)
 bool LTMacInput_IsMouseButtonDown(unsigned int nButton)
 {
 	return (nButton < 3) ? g_aMouseDown[nButton] : false;
+}
+
+int LTMacInput_TakeWheelNotch(void)
+{
+	if (g_bWheelRelease)
+	{
+		g_bWheelRelease = false;
+		return 0;
+	}
+	if (!g_nWheelNotches)
+		return 0;
+
+	const int nNotch = (g_nWheelNotches > 0) ? 1 : -1;
+	g_nWheelNotches -= nNotch;
+	g_bWheelRelease = true;
+	return nNotch;
+}
+
+void LTMacInput_ClearWheel(void)
+{
+	g_nWheelNotches = 0;
+	g_fWheelPoints = 0.0f;
 }
 
 // --------------------------------------------------------------------------
@@ -540,6 +642,7 @@ void LTMacInput_ClearAll(void)
 	memset(g_aMouseDown, 0, sizeof(g_aMouseDown));
 	g_nKeyDowns = g_nKeyUps = 0;
 	g_fMouseDX = g_fMouseDY = 0.0f;
+	LTMacInput_ClearWheel();
 }
 
 // ======================================================================= //

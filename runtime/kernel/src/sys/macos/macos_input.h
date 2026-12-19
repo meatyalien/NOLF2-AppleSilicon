@@ -63,6 +63,15 @@ void LTMacInput_ClearMouseDelta(void);
 // Mouse buttons: 0 = left, 1 = right, 2 = middle.
 bool LTMacInput_IsMouseButtonDown(unsigned int nButton);
 
+// Mouse wheel (also a two-finger swipe on a trackpad or Magic Mouse), in wheel
+// notches. Takes the next waiting notch: +1 = wheel up (away from the player),
+// -1 = wheel down, 0 = nothing. Call once per input sample. After each notch
+// the next call returns 0, so that the command bound to the wheel is released
+// before it is pressed again -- two notches are two presses, not one long one.
+int  LTMacInput_TakeWheelNotch(void);
+// Drop the notches that are still waiting.
+void LTMacInput_ClearWheel(void);
+
 // --- Key ENUMERATION and NAMING, for the Controls menu -------------------
 // The bind system needs three things this file is the only owner of: which
 // keys exist, what each is called on screen, and which one the player just

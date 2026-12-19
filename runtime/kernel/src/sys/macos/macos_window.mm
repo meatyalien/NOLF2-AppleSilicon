@@ -941,12 +941,27 @@ bool LTMacWin_IsMouseCaptured(void) { return g_bCaptureActive; }
 // The pointer on screen does NOT move (nothing here touches the HID system or
 // needs a permission), and the events arrive whether or not the app has focus.
 // --------------------------------------------------------------------------
+static bool g_bTestMouse = false;   // LT_TEST_MOUSE has steps
+
+// One scroll event as the system makes them: a notch of a wheel mouse (whole
+// lines) or a piece of a trackpad swipe (points).
+static void ltmac_PostTestScroll(bool bPoints, int nAmount) {
+    CGEventRef cg = CGEventCreateScrollWheelEvent(
+        NULL, bPoints ? kCGScrollEventUnitPixel : kCGScrollEventUnitLine, 1, nAmount);
+    if (!cg) return;
+    NSEvent* ev = [NSEvent eventWithCGEvent:cg];
+    if (ev) [NSApp postEvent:ev atStart:NO];
+    CFRelease(cg);
+}
+
 static void ltmac_TickTestMouse(void) {
     // A step may also be ":down"/":up" (left button) or ":rdown"/":rup" (right):
     // a PRESS held across later steps and its release -- e.g. Use bound to a
     // mouse button, held while an intel sheet opens (issue #30).
-    enum { kMove, kClick, kDown, kUp, kRDown, kRUp };
-    struct Step { double t; double x, y; int nKind; bool done; };
+    // Or the wheel (issue #33): ":wheel=<n>" is n notches, negative = down, and
+    // ":swipe=<n>" a trackpad swipe of n points.
+    enum { kMove, kClick, kDown, kUp, kRDown, kRUp, kWheel, kSwipe };
+    struct Step { double t; double x, y; int nKind; int nAmount; bool done; };
     static Step   s_aSteps[16];
     static int    s_nSteps = -1;
     static double s_fStart = 0.0;
@@ -963,7 +978,10 @@ static void ltmac_TickTestMouse(void) {
             if (sscanf(p, " %lf:%lf,%lf%n", &s.t, &s.x, &s.y, &nUsed) != 3) break;
             p += nUsed;
             s.nKind = kMove;
-            if      (strncmp(p, ":click", 6) == 0) { s.nKind = kClick; p += 6; }
+            s.nAmount = 0;
+            if      (sscanf(p, ":wheel=%d%n", &s.nAmount, &nUsed) == 1) { s.nKind = kWheel; p += nUsed; }
+            else if (sscanf(p, ":swipe=%d%n", &s.nAmount, &nUsed) == 1) { s.nKind = kSwipe; p += nUsed; }
+            else if (strncmp(p, ":click", 6) == 0) { s.nKind = kClick; p += 6; }
             else if (strncmp(p, ":rdown", 6) == 0) { s.nKind = kRDown; p += 6; }
             else if (strncmp(p, ":down", 5) == 0)  { s.nKind = kDown;  p += 5; }
             else if (strncmp(p, ":rup", 4) == 0)   { s.nKind = kRUp;   p += 4; }
@@ -971,6 +989,7 @@ static void ltmac_TickTestMouse(void) {
             s.done = false;
             s_aSteps[s_nSteps++] = s;
         }
+        g_bTestMouse = s_nSteps > 0;
         if (getenv("LT_TEST_MOUSE"))
             fprintf(stderr, "[in] LT_TEST_MOUSE on -- %d synthetic mouse step(s) "
                             "(screen points from the top-left)\n", s_nSteps);
@@ -981,6 +1000,17 @@ static void ltmac_TickTestMouse(void) {
         Step& s = s_aSteps[i];
         if (s.done || fNow - s_fStart < s.t) continue;
         s.done = true;
+
+        if (s.nKind == kWheel || s.nKind == kSwipe) {
+            const bool bPoints = (s.nKind == kSwipe);
+            const int  nSize   = bPoints ? 10 : 1;       // per event
+            const int  nSign   = (s.nAmount < 0) ? -1 : 1;
+            fprintf(stderr, "[in] LT_TEST_MOUSE: %s %+d (t=%.2fs)\n",
+                    bPoints ? "swipe" : "wheel", s.nAmount, fNow - s_fStart);
+            for (int n = s.nAmount * nSign; n > 0; n -= nSize)
+                ltmac_PostTestScroll(bPoints, nSign * (n < nSize ? n : nSize));
+            continue;
+        }
 
         NSScreen* pScreen = [g_pWindow screen] ?: [NSScreen mainScreen];
         NSRect    scr     = pScreen ? [pScreen frame] : NSZeroRect;
@@ -1196,6 +1226,13 @@ void LTMacWin_PumpEvents(void) {
             bool bMouseDown = ([ev type] == NSEventTypeLeftMouseDown  ||
                                [ev type] == NSEventTypeRightMouseDown ||
                                [ev type] == NSEventTypeOtherMouseDown);
+
+            // macOS sends scrolling to the window under the pointer, active or
+            // not -- unlike keys and clicks. Scrolling over a game that waits in
+            // the background is not input for it.
+            if ([ev type] == NSEventTypeScrollWheel && !ltmac_AppHasFocus() && !g_bTestMouse)
+                continue;
+
             bool bHandled   = LTMacInput_HandleEvent((void*)ev);
             if (bMouseDown && !ltmac_AppHasFocus()) {
                 ltmac_ActivateSelf();
