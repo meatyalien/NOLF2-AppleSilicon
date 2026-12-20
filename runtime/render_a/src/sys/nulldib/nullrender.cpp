@@ -338,7 +338,7 @@ enum { NR_MAX_DUMP_FRAMES = 16 };
 // drew was 1706, 59171 and 70928. A frame NUMBER is only meaningful within one
 // run — which is exactly why LT_DUMP_SWAP_T below exists.
 int g_nSwapCount = 0;
-static int nr_ParseDumpList(const char *pEnv, int *pOut)
+static int nr_ParseDumpList(const char *pEnv, int *pOut, int nScale = 1)
 {
 	if (!pEnv)
 		return 0;
@@ -350,7 +350,7 @@ static int nr_ParseDumpList(const char *pEnv, int *pOut)
 			++p;
 		if (!*p)
 			break;
-		int nVal = atoi(p);
+		int nVal = (nScale == 1) ? atoi(p) : (int)(atof(p) * nScale + 0.5);
 		if (nVal > 0)
 			pOut[nCount++] = nVal;
 		while (*p && *p != ',' && *p != ' ')
@@ -551,6 +551,9 @@ int nr_RenderScene(struct SceneDesc *pScene)
 			RObjectList_Draw(pScene->m_pObjectList, pScene->m_ObjectListSize);
 			return 0;
 		}
+
+		// Sprite-textured surfaces play on the scene's own frame time (issue #35).
+		RWorld_UpdateSprites(pScene->m_FrameTime);
 
 		// --- sky pass (backdrop, before the world) ---
 		// Same sky camera as the GL path: the camera's normalized position
@@ -926,7 +929,9 @@ void nr_SwapBuffers(uint flags)
 	}
 
 	// ★ LT_DUMP_SWAP_T="<sec>[,<sec>...]" — dump the first presented frame at or
-	// after each of those ELAPSED SECONDS, to /tmp/nolf2_swapt_<sec>.ppm.
+	// after each of those ELAPSED SECONDS, to /tmp/nolf2_swapt_<sec>.ppm. A fraction
+	// (18.25) goes to /tmp/nolf2_swaptms_<milliseconds>.ppm: an animation is judged by
+	// pictures less than a second apart (issue #35).
 	//
 	// This is the one to reach for when you want a specific place in the game.
 	// LT_DUMP_SWAP's frame numbers are not reproducible between runs (see
@@ -940,7 +945,7 @@ void nr_SwapBuffers(uint flags)
 	static double s_fDumpTStart = 0.0;
 	if (s_nDumpTCount < 0)
 	{
-		s_nDumpTCount = nr_ParseDumpList(getenv("LT_DUMP_SWAP_T"), s_aDumpT);
+		s_nDumpTCount = nr_ParseDumpList(getenv("LT_DUMP_SWAP_T"), s_aDumpT, 1000);
 		for (int i = 0; i < NR_MAX_DUMP_FRAMES; ++i)
 			s_bDumpTDone[i] = false;
 		struct timeval tv;
@@ -954,10 +959,13 @@ void nr_SwapBuffers(uint flags)
 		const double fElapsed = ((double)tv.tv_sec + tv.tv_usec * 1e-6) - s_fDumpTStart;
 		for (int i = 0; i < s_nDumpTCount; ++i)
 		{
-			if (!s_bDumpTDone[i] && fElapsed >= (double)s_aDumpT[i])
+			if (!s_bDumpTDone[i] && fElapsed * 1000.0 >= (double)s_aDumpT[i])
 			{
 				s_bDumpTDone[i] = true;
-				nr_DumpDrawable(s_aDumpT[i], "swapt", true);
+				if (s_aDumpT[i] % 1000)
+					nr_DumpDrawable(s_aDumpT[i], "swaptms", true);
+				else
+					nr_DumpDrawable(s_aDumpT[i] / 1000, "swapt", true);
 			}
 		}
 	}

@@ -58,6 +58,67 @@ static RWorld           *g_pMainWorld = 0;
 static std::vector<RWorld*> g_aWorldModels;   // parsed, not drawn yet (doors etc.)
 static uint32             g_nTotalVerts = 0, g_nTotalTris = 0;
 
+// The sections whose base texture is an animated sprite, and the time they have
+// been playing. Collected once the world is complete, so the pointers are stable.
+static std::vector<RWSection*> g_aSpriteSections;
+static uint32                  g_nSpriteTimeMS = 0;
+
+static void rw_CollectSpriteSections(RWorld *pWorld)
+{
+	for (size_t b = 0; b < pWorld->m_aBlocks.size(); ++b)
+	{
+		std::vector<RWSection> &aSections = pWorld->m_aBlocks[b].m_aSections;
+		for (size_t n = 0; n < aSections.size(); ++n)
+			if (!aSections[n].m_aSpriteFrames.empty())
+				g_aSpriteSections.push_back(&aSections[n]);
+	}
+}
+
+// D3D gives every section its own SpriteTracker and advances it by the scene's frame
+// time when the section is drawn (CInternalSection::UpdateTexture,
+// d3d_rendershader_base.h). Trackers always loop, so one shared clock shows the same
+// animation; only the phase of a surface that has been out of sight differs.
+void RWorld_UpdateSprites(float fFrameTime)
+{
+	if (g_aSpriteSections.empty() || !(fFrameTime > 0.0f))
+		return;
+
+	static int s_nOff = -1;   // LT_NO_WORLDSPR=1: stay on the first frame, as before issue #35
+	if (s_nOff < 0)
+	{
+		s_nOff = getenv("LT_NO_WORLDSPR") ? 1 : 0;
+		if (s_nOff)
+			fprintf(stderr, "[worldspr] OFF (LT_NO_WORLDSPR): sprite surfaces stay on their first frame\n");
+	}
+	if (s_nOff)
+		return;
+
+	g_nSpriteTimeMS += (uint32)(fFrameTime * 1000.0f + 0.5f);
+
+	static int s_nTrace = -1;   // LT_TRACE_WORLDSPR=1: every frame change of the first section per sprite
+	if (s_nTrace < 0) s_nTrace = getenv("LT_TRACE_WORLDSPR") ? 1 : 0;
+
+	for (size_t n = 0; n < g_aSpriteSections.size(); ++n)
+	{
+		RWSection &cS = *g_aSpriteSections[n];
+		const size_t nFrame = (g_nSpriteTimeMS / cS.m_nSpriteFrameMS) % cS.m_aSpriteFrames.size();
+		SharedTexture *pFrame = cS.m_aSpriteFrames[nFrame];
+		if (pFrame == cS.m_pTexture)
+			continue;
+		cS.m_pTexture = pFrame;
+		if (s_nTrace)
+		{
+			bool bFirst = true;
+			for (size_t m = 0; m < n && bFirst; ++m)
+				bFirst = (g_aSpriteSections[m]->m_sTexName != cS.m_sTexName);
+			if (bFirst)
+				fprintf(stderr, "[worldspr] %u ms: %s frame %u/%u -> %s\n", g_nSpriteTimeMS,
+				        cS.m_sTexName.c_str(), (uint32)nFrame, (uint32)cS.m_aSpriteFrames.size(),
+				        pFrame ? RTex_GetName(pFrame) : "<none>");
+		}
+	}
+}
+
 
 // ---------------------------------------------------------------------------
 // Composed VERTEX lighting (Gouraud surfaces).
@@ -789,10 +850,10 @@ static bool rw_LoadBlock(ILTStream *pStream, RWBlock &cBlock)
 		cSection.m_nStartIndex = nIndexOffset;
 		nIndexOffset += cSection.m_nTriCount * 3;
 
-		// Resolve the base texture (slot 0) through the engine. Sprite-textured
-		// sections (*.spr) need the sprite system — not ported yet; draw those
-		// untextured. Slot 1 is resolved below.
+		// Resolve the base texture (slot 0) through the engine. Slot 1 is resolved
+		// below.
 		cSection.m_pTexture = 0;
+		cSection.m_nSpriteFrameMS = 0;
 		cSection.m_pTexture1 = 0;
 		const char *pTex0 = sTexName[0];
 		cSection.m_sTexName = pTex0 ? pTex0 : "";
@@ -800,17 +861,27 @@ static bool rw_LoadBlock(ILTStream *pStream, RWBlock &cBlock)
 		bool bSprite = (nTexNameLen >= 4) && (stricmp(pTex0 + nTexNameLen - 4, ".spr") == 0);
 		if (pTex0[0] && bSprite)
 		{
-			// Sprite-textured surface (lamp glass, animated signs): load the
-			// .spr through the engine and use its first frame's texture. (The
-			// full animation is a later pass; retail-visible surfaces stop
-			// being untextured holes.)
+			// Sprite-textured surface (propellers, computer screens, signs): load
+			// the .spr through the engine and start on its first frame, as
+			// spr_InitTracker does; RWorld_UpdateSprites plays the rest. (In the
+			// retail levels a .spr only ever sits in slot 0.)
 			FileRef cRef;
 			cRef.m_FileType = FILE_ANYFILE;
 			cRef.m_pFilename = pTex0;
 			Sprite *pSprite = 0;
 			if (LoadSprite(&cRef, &pSprite) == LT_OK && pSprite &&
 			    pSprite->m_nAnims > 0 && pSprite->m_Anims[0].m_nFrames > 0)
-				cSection.m_pTexture = pSprite->m_Anims[0].m_Frames[0].m_pTex;
+			{
+				const SpriteAnim &cAnim = pSprite->m_Anims[0];
+				cSection.m_pTexture = cAnim.m_Frames[0].m_pTex;
+				// The same whole-millisecond frame time spr_UpdateTracker uses.
+				cSection.m_nSpriteFrameMS = cAnim.m_MsFrameRate ? 1000 / cAnim.m_MsFrameRate : 0;
+				if (cAnim.m_nFrames > 1 && cSection.m_nSpriteFrameMS)
+				{
+					for (uint32 nFrame = 0; nFrame < cAnim.m_nFrames; ++nFrame)
+						cSection.m_aSpriteFrames.push_back(cAnim.m_Frames[nFrame].m_pTex);
+				}
+			}
 			if (cSection.m_pTexture)
 				cSection.m_pTexture->SetRefCount(cSection.m_pTexture->GetRefCount() + 1);
 			else
@@ -1149,6 +1220,13 @@ bool RWorld_Load(ILTStream *pStream)
 	fprintf(stderr, "[glw] world render data loaded: %u blocks, %u verts, %u tris, %u worldmodels\n",
 	        (uint32)g_pMainWorld->m_aBlocks.size(), g_nTotalVerts, g_nTotalTris,
 	        (uint32)g_aWorldModels.size());
+
+	rw_CollectSpriteSections(g_pMainWorld);
+	for (size_t nWM = 0; nWM < g_aWorldModels.size(); ++nWM)
+		rw_CollectSpriteSections(g_aWorldModels[nWM]);
+	if (!g_aSpriteSections.empty())
+		fprintf(stderr, "[glw] %u sections with an animated sprite texture\n",
+		        (uint32)g_aSpriteSections.size());
 
 	// The authored occluders and sky portals, counted always (one line), listed one
 	// per line with LT_TRACE_OCCLUDERS=1 (§143).
@@ -1659,7 +1737,9 @@ static void rw_ReleaseTextures(RWorld *pWorld)
 		std::vector<RWSection> &aSections = pWorld->m_aBlocks[nBlock].m_aSections;
 		for (size_t nSection = 0; nSection < aSections.size(); ++nSection)
 		{
-			SharedTexture *pTexture = aSections[nSection].m_pTexture;
+			// An animated sprite holds its reference on frame 0, whatever it shows.
+			SharedTexture *pTexture = aSections[nSection].m_aSpriteFrames.empty()
+				? aSections[nSection].m_pTexture : aSections[nSection].m_aSpriteFrames[0];
 			if (pTexture && pTexture->GetRefCount() > 0)
 				pTexture->SetRefCount(pTexture->GetRefCount() - 1);
 
@@ -1682,6 +1762,8 @@ void RWorld_Free()
 	// ⚠️ BEFORE the worlds are deleted: the per-block GPU handles live on the
 	// blocks, and the lightmap handles are released through rw_ReleaseTextures
 	// just below.
+	g_aSpriteSections.clear();   // points into the worlds deleted here
+	g_nSpriteTimeMS = 0;
 	rw_ReleaseTextures(g_pMainWorld);
 	delete g_pMainWorld;
 	g_pMainWorld = 0;

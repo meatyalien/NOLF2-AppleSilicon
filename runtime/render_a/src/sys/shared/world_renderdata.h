@@ -55,6 +55,13 @@ struct RWSection
 	uint32 m_nTriCount;
 	uint32 m_nStartIndex;   // first index (== triangle start * 3)
 	SharedTexture *m_pTexture;   // base texture (slot 0); NULL = untextured
+	// ★ A SPRITE (.spr) as base texture: all its frames and the time one frame stays
+	// up. RWorld_UpdateSprites puts the current frame into m_pTexture (issue #35).
+	// The TEXTURES are kept, not the Sprite: a level change frees the sprites
+	// (TagAndFreeSprites) before this world is freed, the textures only after it.
+	// The section's texture reference is held on frame 0. Empty for a plain texture.
+	std::vector<SharedTexture*> m_aSpriteFrames;
+	uint32 m_nSpriteFrameMS;
 	// Static lightmap, 0 = none; UV1, clamped. ⚠️ An OPAQUE BACKEND HANDLE:
 	// an index into the Metal lightmap table (it was a GLuint texture name
 	// back when GL owned this). Created/updated/destroyed only through RWorldLM_*.
@@ -273,6 +280,9 @@ bool RWorld_GetSkyPortalExtents(const LTVector &vPos, const LTVector &vR, const 
 
 // Draw the main world's geometry (assumes the caller set up matrices).
 void RWorld_Draw();
+// Advances the sprite-textured surfaces (propellers, computer screens, signs) by the
+// scene's frame time. Once per 3D scene, before anything of the world is drawn.
+void RWorld_UpdateSprites(float fFrameTime);
 
 // Draw the visible world-model instances (doors etc.) with their engine
 // transform (walks the client's OT_WORLDMODEL list). Sky objects (see below)
