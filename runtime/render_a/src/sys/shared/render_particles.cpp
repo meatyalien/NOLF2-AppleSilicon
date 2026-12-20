@@ -302,12 +302,16 @@ static void rp_DrawPass(bool bPlayerView)
 			++nSystems;
 			nSig = nSig * 131u + (uint32)pS->m_nParticles;
 		}
-		static uint32 s_nLastSig = 0xFFFFFFFFu;
-		static uint32 s_nLastSystems = 0xFFFFFFFFu;
-		if (nSig != s_nLastSig || nSystems != s_nLastSystems)
+		// One memory per pass: the player-view pass runs first as soon as a weapon is
+		// out, and with a shared one it used up every change -- the world systems were
+		// then never reported outside cutscenes (issue #34).
+		static uint32 s_aLastSig[2]     = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+		static uint32 s_aLastSystems[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+		const int nPass = bPlayerView ? 1 : 0;
+		if (nSig != s_aLastSig[nPass] || nSystems != s_aLastSystems[nPass])
 		{
-			s_nLastSig = nSig;
-			s_nLastSystems = nSystems;
+			s_aLastSig[nPass] = nSig;
+			s_aLastSystems[nPass] = nSystems;
 			bLog = true;
 		}
 	}

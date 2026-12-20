@@ -325,7 +325,20 @@ bool CSysTexInterface::ReleaseTextureHandle(const HTEXTURE hTexture)
 	// (OLD comment) KLS - The texture will be cleaned up on level switch, don't delete it now
 	// since both the engine and game code may be reference this texture.
 	
-	if(pTexture->GetRefCount() == 0) 
+	// Both comments are right, about different textures (issue #34). The count only
+	// covers handles the GAME took; the engine uses textures it never counts --
+	// above all the frames of a cached Sprite. The tornado's SHINGLE1.SPR and 2X4.SPR
+	// are shown by sprite systems, which release their frames here when the effect
+	// ends, and by particle systems, which only read Sprite::m_Anims. Freeing a frame
+	// at zero left the Sprite pointing at a dead bank entry, and loading a save of the
+	// same level keeps the Sprite: its particles were then drawn as white squares, or
+	// with whatever texture had taken over the entry.
+	//
+	// A texture that came from a file can be in use that way, and it stays findable
+	// through its FileIdentifier, so a new request reuses it: leave it for
+	// TagAndFreeTextures at the next level switch, which knows the engine's users.
+	// One created from data (the console font) belongs to its creator alone.
+	if(pTexture->GetRefCount() == 0 && !pTexture->m_pFile) 
 	{
 		g_pClientMgr->FreeSharedTexture(hTexture); 
 	}
